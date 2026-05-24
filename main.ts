@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Pyth terminal CSV analyzer with optional live TUI-style output.
+ * Pyth terminal CSV analyzer with interactive live dashboard.
  */
 
 type ArgMap = Record<string, string>;
@@ -10,15 +10,13 @@ type Move = { from: string; to: string; fromPrice: number; toPrice: number; absB
 const fs = require("node:fs");
 const path = require("node:path");
 
-const C = {
-  reset: "\x1b[0m",
-  bold: "\x1b[1m",
-  dim: "\x1b[2m",
-  cyan: "\x1b[36m",
-  green: "\x1b[32m",
-  yellow: "\x1b[33m",
-  red: "\x1b[31m",
-  magenta: "\x1b[35m",
+const THEMES: Record<string, Record<string, string>> = {
+  dark: {
+    reset: "\x1b[0m", bold: "\x1b[1m", dim: "\x1b[2m", cyan: "\x1b[36m", green: "\x1b[32m", yellow: "\x1b[33m", red: "\x1b[31m", magenta: "\x1b[35m",
+  },
+  light: {
+    reset: "\x1b[0m", bold: "\x1b[1m", dim: "\x1b[2m", cyan: "\x1b[34m", green: "\x1b[32m", yellow: "\x1b[33m", red: "\x1b[31m", magenta: "\x1b[35m",
+  },
 };
 
 function parseArgs(argv: string[]): ArgMap {
@@ -135,7 +133,7 @@ function analyze(rows: PriceRow[], zThreshold: number, largestN: number) {
   };
 }
 
-function colorSigned(v: number, digits = 2) {
+function colorSigned(v: number, C: Record<string, string>, digits = 2) {
   const t = `${v >= 0 ? "+" : ""}${v.toFixed(digits)}`;
   if (v > 0) return `${C.green}${t}${C.reset}`;
   if (v < 0) return `${C.red}${t}${C.reset}`;
@@ -153,28 +151,39 @@ function spark(rows: PriceRow[], width = 48): string {
   return values.map((v) => bars[Math.min(bars.length - 1, Math.floor(((v - min) / (max - min)) * (bars.length - 1)))]).join("");
 }
 
-function renderLive(input: string, rows: PriceRow[], report: any, z: number, largest: number, refreshSec: number) {
+function tickerLine(report: any, C: Record<string, string>) {
+  return report.largestMoves
+    .slice(0, 6)
+    .map((m: any) => `${m.to.slice(11, 16)} ${colorSigned(m.signedBps, C, 1)}bps`)
+    .join(` ${C.dim}|${C.reset} `);
+}
+
+function renderLive(input: string, rows: PriceRow[], report: any, z: number, largest: number, refreshSec: number, theme: string, tick: number) {
+  const C = THEMES[theme] || THEMES.dark;
   process.stdout.write("\x1bc");
   const last = rows[rows.length - 1];
   const prev = rows[rows.length - 2];
   const lastBps = ((last.price - prev.price) / prev.price) * 10000;
   const clock = new Date().toISOString();
+  const alert = report.anomalies.length > 0 ? `${C.red}${C.bold} ANOMALY WATCH ${C.reset}` : `${C.green} normal ${C.reset}`;
 
-  console.log(`${C.bold}${C.cyan}PYTH TERMINAL • LIVE ANALYZER${C.reset} ${C.dim}${clock}${C.reset}`);
+  console.log(`${C.bold}${C.cyan}PYTH TERMINAL • LIVE ANALYZER${C.reset} ${C.dim}${clock}${C.reset}  ${alert}`);
   console.log(`${C.dim}File:${C.reset} ${input}`);
   console.log(`${C.dim}Rows:${C.reset} ${report.sampleCount}  ${C.dim}Window:${C.reset} ${report.window.from} -> ${report.window.to}`);
-  console.log(`${C.dim}Last:${C.reset} ${last.price.toFixed(6)} (${colorSigned(lastBps, 2)} bps / 5m)`);
+  console.log(`${C.dim}Last:${C.reset} ${last.price.toFixed(6)} (${colorSigned(lastBps, C, 2)} bps / 5m)`);
   console.log(`${C.dim}Range:${C.reset} ${report.price.min.toFixed(3)} .. ${report.price.max.toFixed(3)} (${report.price.rangePct.toFixed(2)}%)`);
   console.log(`${C.dim}p95 abs move:${C.reset} ${report.returns.p95AbsBpsMove.toFixed(2)} bps   ${C.dim}max abs move:${C.reset} ${report.returns.maxAbsBpsMove.toFixed(2)} bps`);
-  console.log(`${C.dim}Drawdown:${C.reset} ${colorSigned(report.drawdown.maxDrawdownPct, 2)}%  ${C.dim}anomalies(z>=${z}):${C.reset} ${report.anomalies.length}`);
+  console.log(`${C.dim}Drawdown:${C.reset} ${colorSigned(report.drawdown.maxDrawdownPct, C, 2)}%  ${C.dim}anomalies(z>=${z}):${C.reset} ${report.anomalies.length}`);
   console.log(`${C.magenta}${spark(rows)}${C.reset}`);
+  console.log(`${C.bold}Ticker:${C.reset} ${tickerLine(report, C)}`);
   console.log("-");
   console.log(`${C.bold}Top moves:${C.reset}`);
   report.largestMoves.slice(0, Math.min(5, largest)).forEach((m: any, i: number) => {
-    console.log(`${String(i + 1).padStart(2, "0")}. ${m.from} -> ${m.to} | ${colorSigned(m.signedBps, 2)} bps`);
+    const flash = tick % 2 === 0 && Math.abs(m.signedBps) > report.returns.p95AbsBpsMove ? C.yellow : "";
+    console.log(`${String(i + 1).padStart(2, "0")}. ${m.from} -> ${m.to} | ${flash}${colorSigned(m.signedBps, C, 2)} bps${C.reset}`);
   });
   console.log("-");
-  console.log(`${C.dim}Refresh:${C.reset} ${refreshSec}s  ${C.dim}Press Ctrl+C to stop${C.reset}`);
+  console.log(`${C.dim}Refresh:${C.reset} ${refreshSec}s  ${C.dim}Theme:${C.reset} ${theme}  ${C.dim}Press Ctrl+C to stop${C.reset}`);
 }
 
 function main() {
@@ -188,38 +197,51 @@ function main() {
   const summaryOnly = args["summary-only"] === "true";
   const live = args.live === "true";
   const refreshSec = Number(args.refresh || "5");
+  const theme = args.theme === "light" ? "light" : "dark";
   const abs = path.resolve(args.input);
+  let tick = 0;
 
   const runOnce = () => {
-    const rows = parseCsv(abs);
-    const report = analyze(rows, z, largest);
-    if (live) {
-      renderLive(abs, rows, report, z, largest, refreshSec);
-      return;
-    }
-    const payload = summaryOnly
-      ? {
-          config: { input: abs, zThreshold: z, largestMoves: largest, summaryOnly: true },
-          report: {
-            sampleCount: report.sampleCount,
-            window: report.window,
-            price: report.price,
-            returns: report.returns,
-            drawdown: report.drawdown,
-            anomalyCount: report.anomalies.length,
-            topAnomalies: report.anomalies.slice(0, 5),
-            largestMoves: report.largestMoves,
-          },
-        }
-      : { config: { input: abs, zThreshold: z, largestMoves: largest }, report };
+    tick += 1;
+    try {
+      const rows = parseCsv(abs);
+      const report = analyze(rows, z, largest);
+      if (live) {
+        renderLive(abs, rows, report, z, largest, refreshSec, theme, tick);
+        return;
+      }
+      const payload = summaryOnly
+        ? {
+            config: { input: abs, zThreshold: z, largestMoves: largest, summaryOnly: true },
+            report: {
+              sampleCount: report.sampleCount,
+              window: report.window,
+              price: report.price,
+              returns: report.returns,
+              drawdown: report.drawdown,
+              anomalyCount: report.anomalies.length,
+              topAnomalies: report.anomalies.slice(0, 5),
+              largestMoves: report.largestMoves,
+            },
+          }
+        : { config: { input: abs, zThreshold: z, largestMoves: largest }, report };
 
-    const pretty = JSON.stringify(payload, null, 2);
-    if (args.out) {
-      const outPath = path.resolve(args.out);
-      fs.writeFileSync(outPath, pretty + "\n", "utf8");
-      console.error(`Saved report to ${outPath}`);
+      const pretty = JSON.stringify(payload, null, 2);
+      if (args.out) {
+        const outPath = path.resolve(args.out);
+        fs.writeFileSync(outPath, pretty + "\n", "utf8");
+        console.error(`Saved report to ${outPath}`);
+      }
+      console.log(pretty);
+    } catch (err: any) {
+      if (!live) throw err;
+      const C = THEMES[theme] || THEMES.dark;
+      process.stdout.write("\x1bc");
+      console.log(`${C.red}${C.bold}LIVE WAITING FOR VALID CSV DATA...${C.reset}`);
+      console.log(`${C.dim}${String(err.message || err)}${C.reset}`);
+      console.log(`${C.dim}File:${C.reset} ${abs}`);
+      console.log(`${C.dim}Refresh:${C.reset} ${refreshSec}s`);
     }
-    console.log(pretty);
   };
 
   runOnce();
