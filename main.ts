@@ -1,12 +1,10 @@
 #!/usr/bin/env node
 /**
- * Pyth publisher stress-test (Variant C).
+ * Pyth terminal CSV analyzer for view-only exports (timestamp, price).
  *
  * Usage:
- *   node main.ts --input ./data/publisher_snapshots.csv --top 5 --mode median
- *
- * CSV required columns:
- *   ts,feed,publisher,price
+ *   node main.ts --input ./eth.csv
+ *   node main.ts --input ./eth.csv --z 3 --largest 10
  */
 
 const fs = require("node:fs");
