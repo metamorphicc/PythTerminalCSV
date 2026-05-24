@@ -13,62 +13,65 @@ const path = require("node:path");
 function parseArgs(argv) {
   const out = {};
   for (let i = 0; i < argv.length; i++) {
-    const t = argv[i];
-    if (!t.startsWith("--")) continue;
-    const key = t.slice(2);
-    const val = argv[i + 1] && !argv[i + 1].startsWith("--") ? argv[++i] : "true";
-    out[key] = val;
+    const token = argv[i];
+    if (!token.startsWith("--")) continue;
+    const key = token.slice(2);
+    const value = argv[i + 1] && !argv[i + 1].startsWith("--") ? argv[++i] : "true";
+    out[key] = value;
   }
   return out;
 }
 
-function pickHeader(headers, aliases, required = false) {
-  const normalized = headers.map((h) => h.trim().toLowerCase());
-  for (const alias of aliases) {
-    const idx = normalized.indexOf(alias.toLowerCase());
-    if (idx >= 0) return headers[idx];
-  }
-  if (required) throw new Error(`Missing required column. One of: ${aliases.join(", ")}`);
-  return null;
-}
-
 function parseCsv(inputPath) {
   const raw = fs.readFileSync(inputPath, "utf8").trim();
-  const lines = raw.split(/\r?\n/).filter(Boolean);
+  const lines = raw.split(/\r?\n/);
   if (lines.length < 2) throw new Error("CSV must include header + at least 1 data row");
 
-  const headers = lines[0].split(",").map((h) => h.trim());
-  const tsCol = pickHeader(headers, ["timestamp", "ts", "time"], true);
-  const priceCol = pickHeader(headers, ["price", "pyth_price", "value"], true);
-  const tsIdx = headers.indexOf(tsCol);
-  const pxIdx = headers.indexOf(priceCol);
+  const header = lines[0].split(",").map((h) => h.trim());
+  const idx = {
+    ts: header.indexOf("ts"),
+    feed: header.indexOf("feed"),
+    publisher: header.indexOf("publisher"),
+    price: header.indexOf("price"),
+  };
+
+  if (Object.values(idx).some((v) => v < 0)) {
+    throw new Error("CSV must contain columns: ts,feed,publisher,price");
+  }
 
   const rows = [];
   for (let i = 1; i < lines.length; i++) {
-    const cols = lines[i].split(",");
-    const ts = (cols[tsIdx] || "").trim();
-    const price = Number((cols[pxIdx] || "").trim());
-
-    if (ts.toLowerCase() === "timestamp") continue; // tolerate repeated header blocks
-    if (!ts || !Number.isFinite(price)) continue;
-
-    rows.push({ ts, price });
+    const cols = lines[i].split(",").map((c) => c.trim());
+    const price = Number(cols[idx.price]);
+    if (!Number.isFinite(price)) continue;
+    rows.push({
+      ts: cols[idx.ts],
+      feed: cols[idx.feed],
+      publisher: cols[idx.publisher],
+      price,
+    });
   }
-
-  rows.sort((a, b) => new Date(a.ts).getTime() - new Date(b.ts).getTime());
   return rows;
 }
 
-function mean(arr) {
-  if (!arr.length) return NaN;
-  return arr.reduce((a, b) => a + b, 0) / arr.length;
+function toSnapshots(rows) {
+  const buckets = new Map();
+  for (const r of rows) {
+    const key = `${r.feed}__${r.ts}`;
+    if (!buckets.has(key)) {
+      buckets.set(key, { ts: r.ts, feed: r.feed, pricesByPublisher: {} });
+    }
+    buckets.get(key).pricesByPublisher[r.publisher] = r.price;
+  }
+  return [...buckets.values()].sort((a, b) => (a.ts < b.ts ? -1 : 1));
 }
 
-function stdev(arr) {
-  if (arr.length < 2) return 0;
-  const m = mean(arr);
-  const v = mean(arr.map((x) => (x - m) ** 2));
-  return Math.sqrt(v);
+function aggregate(prices, mode) {
+  if (!prices.length) return NaN;
+  if (mode === "mean") return prices.reduce((s, x) => s + x, 0) / prices.length;
+  const sorted = [...prices].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 0 ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid];
 }
 
 function percentile(arr, p) {
@@ -78,105 +81,92 @@ function percentile(arr, p) {
   return s[idx];
 }
 
-function analyze(rows, zThreshold, largestN) {
-  if (rows.length < 2) throw new Error("Need at least 2 rows for return analytics");
+function bpsDiff(base, test) {
+  if (!Number.isFinite(base) || base === 0 || !Number.isFinite(test)) return NaN;
+  return ((test - base) / base) * 10_000;
+}
 
-  const returns = [];
-  const moves = [];
+function runScenario(snapshots, mode, removedPublishers, stressBps) {
+  const perFeed = new Map();
 
-  for (let i = 1; i < rows.length; i++) {
-    const prev = rows[i - 1];
-    const cur = rows[i];
-    const r = Math.log(cur.price / prev.price);
-    returns.push(r);
+  for (const snap of snapshots) {
+    const all = Object.values(snap.pricesByPublisher);
+    const kept = Object.entries(snap.pricesByPublisher)
+      .filter(([pub]) => !removedPublishers.has(pub))
+      .map(([, price]) => price);
 
-    const bps = ((cur.price - prev.price) / prev.price) * 10000;
-    moves.push({
-      from: prev.ts,
-      to: cur.ts,
-      fromPrice: prev.price,
-      toPrice: cur.price,
-      absBps: Math.abs(bps),
-      signedBps: bps,
+    if (all.length < 2 || kept.length < 2) continue;
+
+    const base = aggregate(all, mode);
+    const test = aggregate(kept, mode);
+    const diff = bpsDiff(base, test);
+    if (!Number.isFinite(diff)) continue;
+
+    if (!perFeed.has(snap.feed)) perFeed.set(snap.feed, []);
+    perFeed.get(snap.feed).push(Math.abs(diff));
+  }
+
+  const out = [];
+  for (const [feed, values] of perFeed.entries()) {
+    const hits = values.filter((x) => x >= stressBps).length;
+    out.push({
+      scenario: removedPublishers.size ? `drop:${[...removedPublishers].join("+")}` : "baseline",
+      feed,
+      meanAbsBps: Number((values.reduce((a, b) => a + b, 0) / values.length).toFixed(4)),
+      p95AbsBps: Number(percentile(values, 95).toFixed(4)),
+      maxAbsBps: Number(Math.max(...values).toFixed(4)),
+      stressHitRatePct: Number(((hits / values.length) * 100).toFixed(2)),
+      sampleCount: values.length,
     });
   }
 
-  const mu = mean(returns);
-  const sigma = stdev(returns);
+  return out;
+}
 
-  const anomalies = moves
-    .map((m, i) => {
-      const z = sigma === 0 ? 0 : (returns[i] - mu) / sigma;
-      return { ...m, zScore: z };
-    })
-    .filter((m) => Math.abs(m.zScore) >= zThreshold)
-    .sort((a, b) => Math.abs(b.zScore) - Math.abs(a.zScore));
-
-  let peak = rows[0].price;
-  let maxDrawdown = 0;
-  let ddStart = rows[0].ts;
-  let ddEnd = rows[0].ts;
-  let currentPeakTs = rows[0].ts;
-
-  for (const row of rows) {
-    if (row.price > peak) {
-      peak = row.price;
-      currentPeakTs = row.ts;
-    }
-    const dd = (row.price - peak) / peak;
-    if (dd < maxDrawdown) {
-      maxDrawdown = dd;
-      ddStart = currentPeakTs;
-      ddEnd = row.ts;
-    }
-  }
-
-  const topMoves = [...moves].sort((a, b) => b.absBps - a.absBps).slice(0, largestN);
-
-  return {
-    sampleCount: rows.length,
-    window: { from: rows[0].ts, to: rows[rows.length - 1].ts },
-    price: {
-      start: rows[0].price,
-      end: rows[rows.length - 1].price,
-      min: Math.min(...rows.map((r) => r.price)),
-      max: Math.max(...rows.map((r) => r.price)),
-      rangePct: ((Math.max(...rows.map((r) => r.price)) - Math.min(...rows.map((r) => r.price))) / rows[0].price) * 100,
-    },
-    returns: {
-      meanLogReturn: mu,
-      stdevLogReturn: sigma,
-      p95AbsBpsMove: percentile(moves.map((m) => m.absBps), 95),
-      maxAbsBpsMove: Math.max(...moves.map((m) => m.absBps)),
-    },
-    drawdown: {
-      maxDrawdownPct: maxDrawdown * 100,
-      from: ddStart,
-      to: ddEnd,
-    },
-    anomalies,
-    largestMoves: topMoves,
-  };
+function topPublishers(rows, topN) {
+  const counts = new Map();
+  for (const r of rows) counts.set(r.publisher, (counts.get(r.publisher) || 0) + 1);
+  return [...counts.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, topN)
+    .map(([pub]) => pub);
 }
 
 function main() {
   const args = parseArgs(process.argv.slice(2));
-  if (!args.input) {
-    console.error("Missing --input ./file.csv");
+  const input = args.input;
+  if (!input) {
+    console.error("Missing --input path/to/publisher_snapshots.csv");
     process.exit(1);
   }
 
-  const z = Number(args.z || "3");
-  const largest = Number(args.largest || "10");
-  const abs = path.resolve(args.input);
+  const mode = args.mode === "mean" ? "mean" : "median";
+  const topN = Number(args.top || "5");
+  const stressBps = Number(args.stressBps || "5");
+
+  const abs = path.resolve(input);
   const rows = parseCsv(abs);
-  const report = analyze(rows, z, largest);
+  const snapshots = toSnapshots(rows);
+
+  const publishers = topPublishers(rows, topN);
+  const allResults = [];
+
+  allResults.push(...runScenario(snapshots, mode, new Set(), stressBps));
+  for (const pub of publishers) {
+    allResults.push(...runScenario(snapshots, mode, new Set([pub]), stressBps));
+  }
+
+  const byScenarioThenRisk = [...allResults].sort((a, b) => {
+    if (a.scenario === b.scenario) return b.meanAbsBps - a.meanAbsBps;
+    return a.scenario < b.scenario ? -1 : 1;
+  });
 
   console.log(
     JSON.stringify(
       {
-        config: { input: abs, zThreshold: z, largestMoves: largest },
-        report,
+        config: { mode, topN, stressBps, input: abs },
+        candidatePublishers: publishers,
+        results: byScenarioThenRisk,
       },
       null,
       2
